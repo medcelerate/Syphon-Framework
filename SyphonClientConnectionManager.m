@@ -31,6 +31,8 @@
 #import "SyphonClientConnectionManager.h"
 #import "SyphonPrivate.h"
 #import "SyphonMessaging.h"
+#import "SyphonBridgeConnection.h"
+#import "SyphonDirect.h"
 #import <IOSurface/IOSurface.h>
 #import <os/lock.h>
 #import <stdatomic.h>
@@ -71,6 +73,9 @@ static void SyphonClientPrivateRemoveInstance(id instance, NSString *uuid)
 	os_unfair_lock_unlock(&_lookupTableLock);
 }
 
+@interface SyphonClientConnectionManager () <SyphonBridgeClientEndpoint, SyphonDirectClientDelegate>
+@end
+
 @interface SyphonClientConnectionManager (Private)
 - (void)publishNewFrame;
 - (void)setSurfaceID:(IOSurfaceID)surfaceID;
@@ -94,6 +99,13 @@ static void SyphonClientPrivateRemoveInstance(id instance, NSString *uuid)
     NSHashTable *_frameClients;
     dispatch_queue_t _frameQueue;
     os_unfair_lock _lock;
+    // In a sandbox we can't message the server ourself, so SyphonBridge.xpc registers with it for us
+    // and passes on what it receives. nil when we do our own messaging.
+    SyphonBridgeConnection *_bridge;
+    BOOL _bridgeAttached;
+    // With no bridge either, or for a server which is in that position, we use the direct protocol, see SyphonDirect.h
+    BOOL _useDirect;
+    SyphonDirectClient *_directClient;
 }
 
 - (id)initWithServerDescription:(NSDictionary<NSString *, id> *)description
@@ -124,6 +136,14 @@ static void SyphonClientPrivateRemoveInstance(id instance, NSString *uuid)
 		
 		_lock = OS_UNFAIR_LOCK_INIT;
 		_myUUID = SyphonCreateUUIDString();
+		_bridge = [SyphonBridgeConnection sharedConnection];
+		BOOL canUseRegular = _bridge != nil || getenv("APP_SANDBOX_CONTAINER_ID") == NULL;
+		if (!canUseRegular
+			|| ([SyphonDirectRegistry serverSpeaksDirect:_serverUUID] && ![SyphonDirectRegistry serverSpeaksRegular:_serverUUID]))
+		{
+			_useDirect = YES;
+			_bridge = nil;
+		}
         _serverActive = YES; // Until we know better - SyphonClient has API behaviour depending on this
 
 		SyphonClientPrivateInsertInstance(self, _serverUUID);
@@ -133,6 +153,7 @@ static void SyphonClientPrivateRemoveInstance(id instance, NSString *uuid)
 
 - (void) dealloc
 {
+	if (_surface) CFRelease(_surface);
 	SyphonClientPrivateRemoveInstance(self, _serverUUID);
 }
 
@@ -187,7 +208,12 @@ static void SyphonClientPrivateRemoveInstance(id instance, NSString *uuid)
     }
     [_infoClients addObject:client];
 	BOOL shouldSendAdd = NO;
-	if (_infoClients.count == 1)
+	if (_infoClients.count == 1 && (_bridge || _useDirect))
+	{
+		_bridgeAttached = YES;
+		shouldSendAdd = YES;
+	}
+	else if (_infoClients.count == 1)
 	{
 		// set up a connection to receive and deal with messages from the server
         NSSet *classes = [NSSet setWithObjects:[NSString class], [NSNumber class], nil];
@@ -233,6 +259,33 @@ static void SyphonClientPrivateRemoveInstance(id instance, NSString *uuid)
             [_frameClients addObject:client];
         });
     }
+	if (_useDirect)
+	{
+		if (isFrameClient) atomic_fetch_add(&_handlerCount, 1);
+		if (shouldSendAdd)
+		{
+			SYPHONLOG(@"Registering for updates directly");
+			SyphonDirectClient *directClient = [[SyphonDirectClient alloc] initWithServerUUID:_serverUUID delegate:self];
+			os_unfair_lock_lock(&_lock);
+			_directClient = directClient;
+			os_unfair_lock_unlock(&_lock);
+		}
+		return;
+	}
+	if (_bridge)
+	{
+		BOOL framesChanged = isFrameClient && atomic_fetch_add(&_handlerCount, 1) == 0;
+		if (shouldSendAdd)
+		{
+			[_bridge addClient:self forUUID:_serverUUID];
+		}
+		if (shouldSendAdd || framesChanged)
+		{
+			SYPHONLOG(@"Registering for updates through the bridge");
+			[_bridge.service attachToServer:_serverUUID wantsFrames:atomic_load(&_handlerCount) > 0];
+		}
+		return;
+	}
 	// We can do this outside the lock because we're not using any protected resources
 	if (shouldSendAdd || isFrameClient)
 	{
@@ -271,9 +324,34 @@ static void SyphonClientPrivateRemoveInstance(id instance, NSString *uuid)
     BOOL shouldSendRemove = _infoClients.count == 0 ? YES : NO;
 	if (shouldSendRemove)
 	{
+        _bridgeAttached = NO;
         [self endConnectionHavingLock:YES];
 	}
+	BOOL serverActive = _serverActive;
+	SyphonDirectClient *directClient = shouldSendRemove ? _directClient : nil;
+	if (shouldSendRemove) _directClient = nil;
 	os_unfair_lock_unlock(&_lock);
+    if (_useDirect)
+    {
+        if (isFrameClient) atomic_fetch_sub(&_handlerCount, 1);
+        [directClient stop];
+        return;
+    }
+    if (_bridge)
+    {
+        BOOL framesChanged = isFrameClient && atomic_fetch_sub(&_handlerCount, 1) == 1;
+        if (shouldSendRemove)
+        {
+            SYPHONLOG(@"De-registering for updates through the bridge");
+            [_bridge removeClientForUUID:_serverUUID];
+            [_bridge.service detachFromServer:_serverUUID];
+        }
+        else if (framesChanged && serverActive)
+        {
+            [_bridge.service attachToServer:_serverUUID wantsFrames:NO];
+        }
+        return;
+    }
     if (_serverActive && (shouldSendRemove || isFrameClient))
     {
         // Remove ourself from the server
@@ -312,7 +390,7 @@ static void SyphonClientPrivateRemoveInstance(id instance, NSString *uuid)
 
 - (IOSurfaceRef)surfaceHavingLock
 {
-	if (!_surface)
+	if (!_surface && !_bridge)
 	{
 		// WHOA - This causes a retain.
 		_surface = IOSurfaceLookup(_surfaceID);
@@ -327,6 +405,79 @@ static void SyphonClientPrivateRemoveInstance(id instance, NSString *uuid)
 	_frameID++; // new surface means a new frame
     [self invalidateFramesHavingLock];
 	os_unfair_lock_unlock(&_lock);
+}
+
+#pragma mark SyphonDirectClientDelegate
+
+- (void)directServerDidChangeSurfaceID:(IOSurfaceID)surfaceID
+{
+	os_unfair_lock_lock(&_lock);
+	BOOL attached = _bridgeAttached;
+	os_unfair_lock_unlock(&_lock);
+	if (attached)
+	{
+		[self setSurfaceID:surfaceID];
+	}
+}
+
+- (void)directServerDidPublishFrame
+{
+	[self bridgeDidPublishFrame];
+}
+
+- (void)directServerDidRetire
+{
+	os_unfair_lock_lock(&_lock);
+	SyphonDirectClient *directClient = _directClient;
+	_directClient = nil;
+	os_unfair_lock_unlock(&_lock);
+	[directClient stop];
+	[self invalidateServerNotHavingLock];
+}
+
+#pragma mark SyphonBridgeClientEndpoint
+
+- (void)bridgeDidChangeSurface:(IOSurface *)surface
+{
+	os_unfair_lock_lock(&_lock);
+	if (_bridgeAttached)
+	{
+		_frameID++; // new surface means a new frame
+		[self invalidateFramesHavingLock];
+		if (surface)
+		{
+			_surface = (IOSurfaceRef)CFBridgingRetain(surface);
+		}
+	}
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (void)bridgeDidPublishFrame
+{
+	os_unfair_lock_lock(&_lock);
+	BOOL hasFrameClients = _frameQueue != nil;
+	os_unfair_lock_unlock(&_lock);
+	if (hasFrameClients)
+	{
+		[self publishNewFrame];
+	}
+}
+
+- (void)bridgeDidRetire
+{
+	[_bridge removeClientForUUID:_serverUUID];
+	[self invalidateServerNotHavingLock];
+}
+
+- (void)bridgeDidRestart
+{
+	os_unfair_lock_lock(&_lock);
+	BOOL attached = _bridgeAttached && _serverActive;
+	os_unfair_lock_unlock(&_lock);
+	if (attached)
+	{
+		[_bridge.service attachToServer:_serverUUID wantsFrames:atomic_load(&_handlerCount) > 0];
+	}
 }
 
 - (IOSurfaceRef)newSurface

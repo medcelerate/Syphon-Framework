@@ -49,5 +49,16 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 @property (readonly) BOOL hasClients;
 - (void)publishNewFrame;
 - (void)setSurfaceID:(IOSurfaceID)newID;
+/*
+ - (void)setSurface:(IOSurfaceRef)surface
+ The surface now being served. The default implementation calls -setSurfaceID:
+ */
+- (void)setSurface:(IOSurfaceRef)surface;
+/*
+ YES if the manager makes the server's presence known itself, in which case it must be kept up to date
+ using -setServerDescription: and no announcements should be posted for the server by anything else.
+ */
+@property (readonly) BOOL handlesBroadcasts;
+- (void)setServerDescription:(NSDictionary<NSString *, id> *)description;
 - (void)setName:(NSString *)name;
 @end

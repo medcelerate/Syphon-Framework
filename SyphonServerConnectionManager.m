@@ -331,6 +331,21 @@
 	});
 }
 
+- (void)setSurface:(IOSurfaceRef)surface
+{
+	[self setSurfaceID:surface ? IOSurfaceGetID(surface) : 0];
+}
+
+- (BOOL)handlesBroadcasts
+{
+	return NO;
+}
+
+- (void)setServerDescription:(NSDictionary<NSString *, id> *)description
+{
+	// Only used by subclasses which handle broadcasts
+}
+
 #pragma mark Notification Handling for NSConnection
 
 - (void)handleDeadConnection

@@ -7,6 +7,8 @@
 
 #import "SyphonServerBase.h"
 #import "SyphonServerConnectionManager.h"
+#import "SyphonBridgedServerConnectionManager.h"
+#import "SyphonDirect.h"
 #import "SyphonPrivate.h"
 #import <os/lock.h>
 
@@ -30,7 +32,9 @@ static void finalizer(void)
     NSString *_name;
     NSString *_uuid;
     BOOL _broadcasts;
-
+    BOOL _bridged; // The bridge announces this server for us
+    BOOL _legacy; // We announce this server ourself, as Syphon always has
+    SyphonDirectServer *_direct; // Reaches sandboxed clients which have no bridge, see SyphonDirect.h
     SyphonServerConnectionManager *_connectionManager;
     id<NSObject> _activityToken;
 
@@ -94,20 +98,43 @@ static void finalizer(void)
 
         _mdLock = OS_UNFAIR_LOCK_INIT;
 
-        _connectionManager = [[SyphonServerConnectionManager alloc] initWithUUID:_uuid options:options];
-
-        [_connectionManager addObserver:self forKeyPath:@"hasClients" options:NSKeyValueObservingOptionPrior context:nil];
-
-        if (![_connectionManager start])
+        // In a sandbox we can neither announce ourself nor be reached by clients, so if SyphonBridge.xpc
+        // is available it does both for us
+        SyphonBridgeConnection *bridge = [SyphonBridgeConnection sharedConnection];
+        if (bridge)
         {
-            return nil;
+            _connectionManager = [[SyphonBridgedServerConnectionManager alloc] initWithUUID:_uuid options:options bridge:bridge];
         }
+        else if (getenv("APP_SANDBOX_CONTAINER_ID") == NULL)
+        {
+            _connectionManager = [[SyphonServerConnectionManager alloc] initWithUUID:_uuid options:options];
+        }
+        // else we are sandboxed with no bridge: only clients which use the direct protocol can reach us
+        _bridged = _connectionManager.handlesBroadcasts;
+        _legacy = _connectionManager != nil && !_bridged;
+
+        if (_connectionManager)
+        {
+            [_connectionManager addObserver:self forKeyPath:@"hasClients" options:NSKeyValueObservingOptionPrior context:nil];
+
+            if (![_connectionManager start])
+            {
+                return nil;
+            }
+        }
+
+        _direct = [[SyphonDirectServer alloc] initWithUUID:_uuid];
+        [_direct addObserver:self forKeyPath:@"hasClients" options:NSKeyValueObservingOptionPrior context:nil];
 
         if (_broadcasts)
         {
-            [[self class] addServerToRetireList:_uuid];
+            if (_legacy)
+            {
+                [[self class] addServerToRetireList:_uuid];
+            }
             [self startBroadcasts];
         }
+        [_direct setServerDescription:self.serverDescription isPublic:_broadcasts];
 
         // Prevent this app from being suspended or terminated eg if it goes off-screen (MacOS 10.9+ only)
         NSProcessInfo *processInfo = [NSProcessInfo processInfo];
@@ -145,18 +172,20 @@ static void finalizer(void)
     os_unfair_lock_lock(&_mdLock);
     _name = newName;
     SyphonServerConnectionManager *connectionManager = _connectionManager;
+    SyphonDirectServer *direct = _direct;
     os_unfair_lock_unlock(&_mdLock);
     [connectionManager setName:newName];
     if (_broadcasts)
     {
         [self broadcastServerUpdate];
     }
+    [direct setServerDescription:self.serverDescription isPublic:_broadcasts];
 }
 
 - (NSDictionary<NSString *, id<NSCoding>> *)serverDescription
 {
     NSDictionary<NSString *, id<NSCoding>> *surface = self.connectionManager.surfaceDescription;
-    if (!surface) surface = [NSDictionary dictionary];
+    if (!surface) surface = @{SyphonSurfaceType: SyphonSurfaceTypeIOSurface};
     /*
      Getting the app name: helper tasks, command-line tools, etc, don't have a NSRunningApplication instance,
      so fall back to NSProcessInfo in those cases, then use an empty string as a last resort.
@@ -179,7 +208,10 @@ static void finalizer(void)
 
 - (BOOL)hasClients
 {
-    return self.connectionManager.hasClients;
+    os_unfair_lock_lock(&_mdLock);
+    SyphonDirectServer *direct = _direct;
+    os_unfair_lock_unlock(&_mdLock);
+    return self.connectionManager.hasClients || direct.hasClients;
 }
 
 /*
@@ -206,9 +238,16 @@ static void finalizer(void)
     os_unfair_lock_lock(&_mdLock);
     SyphonServerConnectionManager *connectionManager = _connectionManager;
     _connectionManager = nil;
+    SyphonDirectServer *direct = _direct;
+    _direct = nil;
     IOSurfaceRef surface = _surface;
     _surface = NULL;
     os_unfair_lock_unlock(&_mdLock);
+    if (direct)
+    {
+        [direct removeObserver:self forKeyPath:@"hasClients"];
+        [direct stop];
+    }
     if (connectionManager)
     {
         [connectionManager removeObserver:self forKeyPath:@"hasClients"];
@@ -293,21 +332,25 @@ static void finalizer(void)
 
 - (void)publish
 {
-    IOSurfaceID surfaceID = 0;
+    IOSurfaceRef surface = NULL;
     os_unfair_lock_lock(&_mdLock);
     SyphonServerConnectionManager *connectionManager = _connectionManager;
+    SyphonDirectServer *direct = _direct;
     BOOL pushPending = _pushPending && _surface != NULL;
     if (pushPending)
     {
-        surfaceID = IOSurfaceGetID(_surface);
+        surface = (IOSurfaceRef)CFRetain(_surface);
         _pushPending = NO;
     }
     os_unfair_lock_unlock(&_mdLock);
     if (pushPending)
     {
-        // Push the new surface ID to clients
-        [connectionManager setSurfaceID:surfaceID];
+        // Push the new surface to clients
+        [connectionManager setSurface:surface];
+        [direct setSurfaceID:IOSurfaceGetID(surface)];
+        CFRelease(surface);
     }
+    [direct publishNewFrame];
     [connectionManager publishNewFrame];
 }
 #pragma mark Notification Handling for Server Presence
@@ -369,6 +412,15 @@ static NSMutableSet *mRetireList = nil;
 
 - (void)startBroadcasts
 {
+    if (_bridged)
+    {
+        [self.connectionManager setServerDescription:self.serverDescription];
+        return;
+    }
+    if (!_legacy)
+    {
+        return;
+    }
     // Register for any Announcement Requests.
     [[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(handleDiscoveryRequest:) name:SyphonServerAnnounceRequest object:nil];
 
@@ -384,7 +436,7 @@ static NSMutableSet *mRetireList = nil;
 
 - (void)broadcastServerAnnounce
 {
-    if (_broadcasts)
+    if (_broadcasts && _legacy)
     {
         NSDictionary *description = self.serverDescription;
         [[NSDistributedNotificationCenter defaultCenter] postNotificationName:SyphonServerAnnounce
@@ -396,6 +448,15 @@ static NSMutableSet *mRetireList = nil;
 
 - (void)broadcastServerUpdate
 {
+    if (_bridged)
+    {
+        [self.connectionManager setServerDescription:self.serverDescription];
+        return;
+    }
+    if (!_legacy)
+    {
+        return;
+    }
     NSDictionary *description = self.serverDescription;
     [[NSDistributedNotificationCenter defaultCenter] postNotificationName:SyphonServerUpdate
                                                                    object:[description objectForKey:SyphonServerDescriptionUUIDKey]
@@ -405,6 +466,11 @@ static NSMutableSet *mRetireList = nil;
 
 - (void)stopBroadcasts
 {
+    if (!_legacy)
+    {
+        // The bridge, if we have one, posted the retirement when the connection manager was stopped
+        return;
+    }
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     NSDictionary *description = self.serverDescription;
     [[NSDistributedNotificationCenter defaultCenter] postNotificationName:SyphonServerRetire

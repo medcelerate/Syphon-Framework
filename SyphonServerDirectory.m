@@ -29,6 +29,7 @@
 
 #import "SyphonServerDirectory.h"
 #import "SyphonPrivate.h"
+#import "SyphonDirect.h"
 #import <Cocoa/Cocoa.h>
 #import <pthread.h>
 
@@ -106,6 +107,9 @@ NSString * const SyphonServerRetireNotification = @"SyphonServerRetireNotificati
 		[[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(handleServerRetire:) name:SyphonServerRetire object:nil];
 		[[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(handleServerUpdate:) name:SyphonServerUpdate object:nil];
 		[[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(handleAccounceRequest:) name:SyphonServerAnnounceRequest object:nil];
+		// Servers also announce in a form which gets out of a sandbox, see SyphonDirect.h
+		[[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(handleDirectAnnounce:) name:SyphonDirectAnnounceNotification object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+		[[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(handleDirectRetire:) name:SyphonDirectRetireNotification object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
 		[self requestServerAnnounce];
     }
     return self;
@@ -224,12 +228,35 @@ NSString * const SyphonServerRetireNotification = @"SyphonServerRetireNotificati
 	pthread_mutex_unlock(&_generalLock);
 }
 
+- (void)handleDirectAnnounce:(NSNotification *)aNotification
+{
+	NSDictionary *description = [SyphonDirectRegistry descriptionForAnnouncement:aNotification.object];
+	if (description)
+	{
+		// The same announcement is made when something changes
+		[self addServerWithDescription:description];
+		[self updateServerWithDescription:description];
+	}
+}
+
+- (void)handleDirectRetire:(NSNotification *)aNotification
+{
+	NSString *uuid = aNotification.object;
+	if ([uuid isKindOfClass:[NSString class]])
+	{
+		[self removeServerWithDescription:@{SyphonServerDescriptionUUIDKey: uuid}];
+	}
+}
+
 - (void)handleServerAnnounce:(NSNotification *)aNotification
 {
-	
-//	SYPHONLOG(@"new server description: %@", serverInfo);
-	
-	NSDictionary* serverInfo = [[aNotification userInfo] pimpedVersionForSyphon];
+	[SyphonDirectRegistry noteRegularAnnouncementForUUID:[[aNotification userInfo] objectForKey:SyphonServerDescriptionUUIDKey]];
+	[self addServerWithDescription:[aNotification userInfo]];
+}
+
+- (void)addServerWithDescription:(NSDictionary *)description
+{
+	NSDictionary* serverInfo = [description pimpedVersionForSyphon];
 	NSString *uuid = [serverInfo objectForKey:SyphonServerDescriptionUUIDKey];
 	// Lock so nobody mutates for the duration
 	pthread_mutex_lock(&_mutateLock);
@@ -260,10 +287,14 @@ NSString * const SyphonServerRetireNotification = @"SyphonServerRetireNotificati
 
 - (void)handleServerRetire:(NSNotification *)aNotification
 {
-//	SYPHONLOG(@"retire server description: %@", serverInfo);
-	
-	NSDictionary* serverInfo = [[aNotification userInfo] pimpedVersionForSyphon];
-	NSString *uuid = [serverInfo objectForKey:SyphonServerDescriptionUUIDKey];
+	[self removeServerWithDescription:[aNotification userInfo]];
+}
+
+- (void)removeServerWithDescription:(NSDictionary *)description
+{
+	NSDictionary* serverInfo = [description pimpedVersionForSyphon];
+	NSString *uuid = [description objectForKey:SyphonServerDescriptionUUIDKey];
+	[SyphonDirectRegistry forgetUUID:uuid];
 	// Lock so nobody mutates for the duration
 	pthread_mutex_lock(&_mutateLock);
 	// lock for access
@@ -277,6 +308,8 @@ NSString * const SyphonServerRetireNotification = @"SyphonServerRetireNotificati
 		[self willChange:NSKeyValueChangeRemoval valuesAtIndexes:indexSet forKey:@"servers"];
 		// lock for access
 		pthread_mutex_lock(&_generalLock);
+		// A direct retirement has only the UUID, so post the description we have
+		if ([description count] <= 1) serverInfo = [_servers objectAtIndex:index];
 		[_servers removeObjectAtIndex:index];
 		// unlock for access so others can access in response to didChange
 		pthread_mutex_unlock(&_generalLock);
@@ -290,15 +323,25 @@ NSString * const SyphonServerRetireNotification = @"SyphonServerRetireNotificati
 
 - (void)handleServerUpdate:(NSNotification *)aNotification
 {
-//	SYPHONLOG(@"updated server description: %@", serverInfo);
+	[self updateServerWithDescription:[aNotification userInfo]];
+}
 
-	NSDictionary* serverInfo = [[aNotification userInfo] pimpedVersionForSyphon];
+- (void)updateServerWithDescription:(NSDictionary *)description
+{
+	NSDictionary* serverInfo = [description pimpedVersionForSyphon];
 	NSString *uuid = [serverInfo objectForKey:SyphonServerDescriptionUUIDKey];
 	// Lock so nobody mutates for the duration
 	pthread_mutex_lock(&_mutateLock);
 	// lock for access
 	pthread_mutex_lock(&_generalLock);
 	NSUInteger index = [_servers indexOfDescriptionForSyphonServerUUID:uuid];
+	// A server announces a change in both protocols, and the second tells us nothing new
+	if (index != NSNotFound
+		&& [(id)[[_servers objectAtIndex:index] objectForKey:SyphonServerDescriptionNameKey] isEqual:[serverInfo objectForKey:SyphonServerDescriptionNameKey]]
+		&& [(id)[[_servers objectAtIndex:index] objectForKey:SyphonServerDescriptionAppNameKey] isEqual:[serverInfo objectForKey:SyphonServerDescriptionAppNameKey]])
+	{
+		index = NSNotFound;
+	}
 	// unlock for access so others can access in response to willChange
 	pthread_mutex_unlock(&_generalLock);
 	if(index != NSNotFound)
