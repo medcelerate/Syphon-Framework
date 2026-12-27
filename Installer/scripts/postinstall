@@ -1,0 +1,60 @@
+#!/bin/sh
+# Installs the Syphon bridge agent for the user who ran the installer, exactly as an app which
+# uses the framework would (see SyphonBridgeAgentInstaller.m). The package only puts the bridge
+# in a staging folder: this script moves it into place unless a newer one is already there.
+
+LABEL="info.v002.Syphon.Bridge.Agent"
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "The Syphon bridge agent is installed per user, not for the whole computer." >&2
+    exit 1
+fi
+
+HOME_DIR="${2%/}"
+if [ -z "$HOME_DIR" ] || [ ! -d "$HOME_DIR/Library" ]; then
+    HOME_DIR="$HOME"
+fi
+
+SUPPORT="$HOME_DIR/Library/Application Support/Syphon"
+STAGED="$SUPPORT/Installer/SyphonBridge.xpc"
+BRIDGE="$SUPPORT/SyphonBridge.xpc"
+AGENTS="$HOME_DIR/Library/LaunchAgents"
+PLIST="$AGENTS/$LABEL.plist"
+DOMAIN="gui/$(id -u)"
+
+version() {
+    v=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$1/Contents/Info.plist" 2>/dev/null)
+    case "$v" in ''|*[!0-9]*) echo -1 ;; *) echo "$v" ;; esac
+}
+
+if [ ! -d "$STAGED" ]; then
+    echo "The bridge was not found at $STAGED" >&2
+    exit 1
+fi
+
+/bin/launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
+
+# Apps with different versions of the framework share the agent, so never replace a newer one
+if [ "$(version "$BRIDGE")" -lt "$(version "$STAGED")" ] || [ ! -x "$BRIDGE/Contents/MacOS/SyphonBridge" ]; then
+    /bin/rm -rf "$BRIDGE"
+    /bin/mv "$STAGED" "$BRIDGE" || exit 1
+fi
+/bin/rm -rf "$SUPPORT/Installer"
+
+/bin/mkdir -p "$AGENTS" || exit 1
+/bin/rm -f "$PLIST"
+/usr/libexec/PlistBuddy \
+    -c "Add :Label string $LABEL" \
+    -c "Add :ProgramArguments array" \
+    -c "Add :ProgramArguments:0 string $BRIDGE/Contents/MacOS/SyphonBridge" \
+    -c "Add :ProgramArguments:1 string --agent" \
+    -c "Add :RunAtLoad bool true" \
+    -c "Add :KeepAlive bool true" \
+    -c "Add :ThrottleInterval integer 1" \
+    -c "Add :ProcessType string Interactive" \
+    -c "Add :LimitLoadToSessionType string Aqua" \
+    "$PLIST" >/dev/null || exit 1
+
+# With no one logged in at the screen (an install over ssh, say) this fails, and the agent starts at the next login
+/bin/launchctl bootstrap "$DOMAIN" "$PLIST" 2>/dev/null || echo "The agent will start when you next log in."
+exit 0

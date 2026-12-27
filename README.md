@@ -23,6 +23,12 @@ This fork adds three ways round that. The public API is unchanged: the framework
 
 **The direct protocol** needs no helper at all, and is what lets two Mac App Store apps from different developers share frames on a Mac with nothing else installed. Every server using this fork speaks it alongside the regular protocol: announcements and new-frame signals are distributed notifications with an object string and no `userInfo`, and frames are global `IOSurface`s. Clients use it only for servers they can't reach any other way. Stock Syphon apps don't see it.
 
+### The agent installer
+
+People who only have Mac App Store apps have nothing to install the agent for them, so it can also be given to them on its own. `Installer/build-agent-pkg.sh` builds `SyphonBridgeAgent-<version>.pkg`, which installs the agent for the user who opens it (into their home folder, so it asks for no administrator password) and never replaces a newer agent with an older one. `Installer/uninstall-agent.sh` removes it.
+
+The `Bridge agent installer` workflow in `.github/workflows` publishes that package, signed with a Developer ID and notarized, as a GitHub release when a tag named `agent-v<version>` is pushed, where the version is the `CFBundleVersion` in `Bridge/Info.plist`. The secrets it needs are listed at the top of the workflow file. Increase that `CFBundleVersion` whenever the bridge changes: it is how an installed agent is known to be out of date.
+
 ### Building for the Mac App Store
 
 Everything in a Mac App Store app must be sandboxed, and the bridge is not, so:

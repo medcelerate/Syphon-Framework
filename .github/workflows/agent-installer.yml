@@ -1,0 +1,131 @@
+# Builds SyphonBridgeAgent-<version>.pkg: the bridge agent on its own, for people who have a
+# sandboxed (Mac App Store) app which uses Syphon and no other app to install the agent for them.
+#
+# Push a tag named agent-v<CFBundleVersion of Bridge/Info.plist>, such as agent-v2, to publish a
+# signed and notarized package as a GitHub release. Run it by hand to get the package as a
+# workflow artifact without releasing it.
+#
+# Repository secrets, needed to sign (without them a run by hand builds an unsigned package, and
+# a tag fails):
+#   MACOS_CERTIFICATES_P12       base64 of one .p12 holding both a "Developer ID Application" and
+#                                a "Developer ID Installer" certificate, with their private keys
+#   MACOS_CERTIFICATES_PASSWORD  the password of that .p12
+#   NOTARY_KEY                   the contents of an App Store Connect API key (.p8 file)
+#   NOTARY_KEY_ID                that key's ID
+#   NOTARY_ISSUER_ID             the issuer ID of the App Store Connect team
+
+name: Bridge agent installer
+
+on:
+  push:
+    tags: ['agent-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: macos-15
+    env:
+      HAS_CERTIFICATES: ${{ secrets.MACOS_CERTIFICATES_P12 != '' }}
+      HAS_NOTARY_KEY: ${{ secrets.NOTARY_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Bridge/Info.plist)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ "$REF_TYPE" = tag ]; then
+            if [ "$REF_NAME" != "agent-v$VERSION" ]; then
+              echo "::error::The tag is $REF_NAME but Bridge/Info.plist has CFBundleVersion $VERSION (expected agent-v$VERSION)"
+              exit 1
+            fi
+            if [ "$HAS_CERTIFICATES" != true ] || [ "$HAS_NOTARY_KEY" != true ]; then
+              echo "::error::A release must be signed and notarized: add the secrets listed at the top of this workflow"
+              exit 1
+            fi
+          fi
+
+      - name: Import the signing certificates
+        if: env.HAS_CERTIFICATES == 'true'
+        env:
+          MACOS_CERTIFICATES_P12: ${{ secrets.MACOS_CERTIFICATES_P12 }}
+          MACOS_CERTIFICATES_PASSWORD: ${{ secrets.MACOS_CERTIFICATES_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 24)
+          echo "$MACOS_CERTIFICATES_P12" | base64 --decode > "$RUNNER_TEMP/certificates.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/certificates.p12" -k "$KEYCHAIN" -P "$MACOS_CERTIFICATES_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/productbuild -T /usr/bin/productsign
+          rm "$RUNNER_TEMP/certificates.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          APP_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
+          INSTALLER_IDENTITY=$(security find-identity -v "$KEYCHAIN" | sed -n 's/.*"\(Developer ID Installer: [^"]*\)".*/\1/p' | head -1)
+          if [ -z "$APP_IDENTITY" ] || [ -z "$INSTALLER_IDENTITY" ]; then
+            echo "::error::The .p12 must hold both a Developer ID Application and a Developer ID Installer identity"
+            exit 1
+          fi
+          {
+            echo "KEYCHAIN=$KEYCHAIN"
+            echo "APP_IDENTITY=$APP_IDENTITY"
+            echo "INSTALLER_IDENTITY=$INSTALLER_IDENTITY"
+          } >> "$GITHUB_ENV"
+
+      - name: Write the notarization key
+        if: env.HAS_CERTIFICATES == 'true' && env.HAS_NOTARY_KEY == 'true'
+        env:
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          printf '%s\n' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          {
+            echo "NOTARY_KEY_PATH=$RUNNER_TEMP/notary.p8"
+            echo "NOTARY_KEY_ID=$NOTARY_KEY_ID"
+            echo "NOTARY_ISSUER_ID=$NOTARY_ISSUER_ID"
+          } >> "$GITHUB_ENV"
+
+      - name: Build the package
+        run: |
+          Installer/build-agent-pkg.sh "$RUNNER_TEMP/out"
+          cp Installer/uninstall-agent.sh "$RUNNER_TEMP/out/"
+          if [ "$HAS_CERTIFICATES" != true ]; then
+            echo "::warning::No signing secrets: this package is unsigned and only good for testing"
+          fi
+
+      - name: Check Gatekeeper accepts it
+        if: env.HAS_CERTIFICATES == 'true' && env.HAS_NOTARY_KEY == 'true'
+        run: spctl --assess --type install -vv "$RUNNER_TEMP"/out/*.pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SyphonBridgeAgent-${{ steps.version.outputs.version }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$REF_NAME" "$RUNNER_TEMP"/out/*.pkg "$RUNNER_TEMP/out/uninstall-agent.sh" \
+            --title "Syphon Bridge Agent $VERSION" \
+            --notes "Installs the Syphon bridge agent for the current user, which lets sandboxed (Mac App Store) apps exchange frames with apps using stock Syphon. Open the package to install it; no administrator password is needed. \`uninstall-agent.sh\` removes it."
+
+      - name: Delete the keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/notary.p8"
