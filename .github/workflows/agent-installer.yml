@@ -10,9 +10,9 @@
 #   MACOS_CERTIFICATES_P12       base64 of one .p12 holding both a "Developer ID Application" and
 #                                a "Developer ID Installer" certificate, with their private keys
 #   MACOS_CERTIFICATES_PASSWORD  the password of that .p12
-#   NOTARY_KEY                   the contents of an App Store Connect API key (.p8 file)
-#   NOTARY_KEY_ID                that key's ID
-#   NOTARY_ISSUER_ID             the issuer ID of the App Store Connect team
+#   APPLE_ID                     the Apple ID (email) of a member of the Developer ID team
+#   APPLE_APP_PASSWORD           an app-specific password for it, made at account.apple.com
+#   APPLE_TEAM_ID                the team's ten-character ID
 
 name: Bridge agent installer
 
@@ -29,7 +29,7 @@ jobs:
     runs-on: macos-15
     env:
       HAS_CERTIFICATES: ${{ secrets.MACOS_CERTIFICATES_P12 != '' }}
-      HAS_NOTARY_KEY: ${{ secrets.NOTARY_KEY != '' }}
+      HAS_NOTARY_KEY: ${{ secrets.APPLE_APP_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -81,21 +81,11 @@ jobs:
             echo "INSTALLER_IDENTITY=$INSTALLER_IDENTITY"
           } >> "$GITHUB_ENV"
 
-      - name: Write the notarization key
-        if: env.HAS_CERTIFICATES == 'true' && env.HAS_NOTARY_KEY == 'true'
-        env:
-          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
-          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
-          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
-        run: |
-          printf '%s\n' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
-          {
-            echo "NOTARY_KEY_PATH=$RUNNER_TEMP/notary.p8"
-            echo "NOTARY_KEY_ID=$NOTARY_KEY_ID"
-            echo "NOTARY_ISSUER_ID=$NOTARY_ISSUER_ID"
-          } >> "$GITHUB_ENV"
-
       - name: Build the package
+        env:
+          APPLE_ID: ${{ env.HAS_CERTIFICATES == 'true' && secrets.APPLE_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           Installer/build-agent-pkg.sh "$RUNNER_TEMP/out"
           cp Installer/uninstall-agent.sh "$RUNNER_TEMP/out/"
@@ -128,4 +118,3 @@ jobs:
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/notary.p8"

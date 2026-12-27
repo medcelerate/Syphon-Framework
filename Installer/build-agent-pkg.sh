@@ -8,8 +8,9 @@
 #   APP_IDENTITY        "Developer ID Application: ..." to sign the bridge (otherwise ad-hoc)
 #   INSTALLER_IDENTITY  "Developer ID Installer: ..." to sign the package (otherwise unsigned)
 #   KEYCHAIN            keychain holding those identities
-#   NOTARY_KEY_PATH, NOTARY_KEY_ID, NOTARY_ISSUER_ID
-#                       an App Store Connect API key, to notarize and staple the package
+#   APPLE_ID, APPLE_APP_PASSWORD, APPLE_TEAM_ID
+#                       an Apple ID, an app-specific password for it (made at account.apple.com)
+#                       and the Developer ID team's ID, to notarize and staple the package
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -72,9 +73,9 @@ else
     echo "   not signed: Gatekeeper will refuse to open it on other Macs"
 fi
 
-if [ -n "${NOTARY_KEY_PATH:-}" ]; then
+if [ -n "${APPLE_ID:-}" ]; then
     echo "== Notarizing"
-    xcrun notarytool submit "$PKG" --key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --wait \
+    xcrun notarytool submit "$PKG" --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait \
         | tee "$WORK/notary.log"
     grep -q "status: Accepted" "$WORK/notary.log"
     xcrun stapler staple "$PKG"
