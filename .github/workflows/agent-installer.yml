@@ -60,11 +60,17 @@ jobs:
         run: |
           KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
           KEYCHAIN_PASSWORD=$(openssl rand -hex 24)
-          echo "$MACOS_CERTIFICATES_P12" | base64 --decode > "$RUNNER_TEMP/certificates.p12"
+          printf '%s' "$MACOS_CERTIFICATES_P12" | base64 --decode > "$RUNNER_TEMP/certificates.p12" || true
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security set-keychain-settings -lut 3600 "$KEYCHAIN"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security import "$RUNNER_TEMP/certificates.p12" -k "$KEYCHAIN" -P "$MACOS_CERTIFICATES_PASSWORD" \
+          # A .p12 is DER, which starts with the byte 0x30. Say so here if the secret is something else,
+          # because the error from security(1) doesn't.
+          if [ "$(head -c 1 "$RUNNER_TEMP/certificates.p12" | xxd -p)" != 30 ]; then
+            echo "::error::MACOS_CERTIFICATES_P12 is not the base64 of a .p12 file (it decodes to $(wc -c < "$RUNNER_TEMP/certificates.p12" | tr -d ' ') bytes of something else). Set it with: base64 -i certificates.p12 | gh secret set MACOS_CERTIFICATES_P12"
+            exit 1
+          fi
+          security import "$RUNNER_TEMP/certificates.p12" -f pkcs12 -k "$KEYCHAIN" -P "$MACOS_CERTIFICATES_PASSWORD" \
             -T /usr/bin/codesign -T /usr/bin/productbuild -T /usr/bin/productsign
           rm "$RUNNER_TEMP/certificates.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
