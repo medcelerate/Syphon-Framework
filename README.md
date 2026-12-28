@@ -21,7 +21,7 @@ This fork adds three ways round that. The public API is unchanged: the framework
 
 **The agent** is that bridge installed in the user's session. Any *unsandboxed* app using this framework installs it the first time it creates a server or client: it copies the bridge to `~/Library/Application Support/Syphon` and writes `~/Library/LaunchAgents/info.v002.Syphon.Bridge.Agent.plist`. An app can opt out with a boolean `NO` for `SyphonInstallBridgeAgent` in its Info.plist. A sandboxed app finds the agent by posting a notification naming a port in its own application group, so apps from different developers each use their own group and need nothing in common.
 
-**The direct protocol** needs no helper at all, and is what lets two Mac App Store apps from different developers share frames on a Mac with nothing else installed. Every server using this fork speaks it alongside the regular protocol: announcements and new-frame signals are distributed notifications with an object string and no `userInfo`, and frames are global `IOSurface`s. Clients use it only for servers they can't reach any other way. Stock Syphon apps don't see it.
+**The direct protocol** needs no helper at all, and is what lets two Mac App Store apps from different developers share frames on a Mac with nothing else installed. Every server using this fork speaks it alongside the regular protocol: announcements are distributed notifications with an object string and no `userInfo`, new-frame signals are Darwin notifications (`notify.h`) whose state carries the surface ID, and frames are global `IOSurface`s. Clients use it only for servers they can't reach any other way. Stock Syphon apps don't see it.
 
 ### The agent installer
 
@@ -45,6 +45,6 @@ Re-sign the nested `SyphonBridge.xpc` with your identity, without the `com.apple
 - A sandboxed app with neither bridge nor agent can't exchange frames with apps using stock Syphon. That needs something outside the sandbox.
 - A sandboxed app looking for an agent which isn't there waits half a second, once, the first time it uses Syphon.
 - The direct protocol and the agent pass surfaces by ID, which relies on global `IOSurface`s (`kIOSurfaceIsGlobal`). Apple has deprecated these; upstream Syphon depends on them in the same way.
-- Direct-protocol frame signals are delivered on the receiving app's main run loop, so a busy main thread delays them.
+- Direct-protocol frames are signalled with Darwin notifications and delivered on a queue of Syphon's own, so they don't wait for either app's main thread. Finding servers, attaching and retiring still arrive on the main run loop, as they do upstream, so an app needs a running main run loop to notice servers and clients coming and going.
 - If the bridge embedded in an app is killed, launchd waits several seconds before starting it again. The agent restarts at once.
 - `SYPHON_USE_BRIDGE=1` / `0` in the environment, or a boolean `SyphonUseBridge` key in the app's Info.plist, forces use of a bridge on or off.

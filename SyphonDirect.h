@@ -7,8 +7,9 @@
     developers. Private.
 
     It uses the only things one sandboxed process may do which another, unrelated, sandboxed process
-    can observe: post a distributed notification which has an object string but no userInfo, and
-    create a global IOSurface. Everything is carried in notification object strings.
+    can observe: post a distributed notification which has an object string but no userInfo, post a
+    Darwin notification, and create a global IOSurface. Everything is carried in notification object
+    strings, except frames, which are Darwin notifications so they don't need a client's main thread.
 
     Every server speaks it alongside the regular protocol (or the bridge). A client uses it only when
     it has no other way to reach a server. Processes using other versions of Syphon don't see it.
@@ -60,8 +61,9 @@ NS_ASSUME_NONNULL_BEGIN
 extern NSString * const SyphonDirectAnnounceNotification;
 // A server has gone. Object: the server's UUID
 extern NSString * const SyphonDirectRetireNotification;
-// A server has a new frame. Object: the server's UUID
-extern NSString * const SyphonDirectFrameNotification;
+// A server has a new frame. Unlike the others this is a Darwin notification (notify.h), named with this prefix
+// then the server's UUID, and its state is the server's surface ID
+extern NSString * const SyphonDirectFrameNotificationPrefix;
 // A client wants frames from a server, repeated every few seconds while it does. Object: "<server UUID>/<client UUID>"
 extern NSString * const SyphonDirectAttachNotification;
 extern NSString * const SyphonDirectDetachNotification;

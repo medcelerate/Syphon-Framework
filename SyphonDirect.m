@@ -7,14 +7,17 @@
 #import "SyphonPrivate.h"
 #import <os/lock.h>
 #import <stdatomic.h>
+#import <notify.h>
 
 NSString * const SyphonDirectAnnounceNotification = @"info.v002.Syphon.Direct.Announce";
 NSString * const SyphonDirectRetireNotification = @"info.v002.Syphon.Direct.Retire";
-NSString * const SyphonDirectFrameNotification = @"info.v002.Syphon.Direct.Frame";
+NSString * const SyphonDirectFrameNotificationPrefix = @"info.v002.Syphon.Direct.Frame.";
 NSString * const SyphonDirectAttachNotification = @"info.v002.Syphon.Direct.Attach";
 NSString * const SyphonDirectDetachNotification = @"info.v002.Syphon.Direct.Detach";
 
-#define kSyphonDirectVersion 1
+// Version 2 moved the frame signal from a distributed notification to a Darwin one
+#define kSyphonDirectVersion 2
+#define kSyphonDirectOldestUsableVersion 2
 // Clients repeat their attach this often, and are dropped if not heard from for the timeout
 #define kSyphonDirectHeartbeatInterval 2.0
 #define kSyphonDirectClientTimeout 7.0
@@ -33,6 +36,16 @@ static void Observe(id observer, SEL selector, NSString *name, NSString *object)
                                               suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
 }
 
+/*
+ Frames are signalled with a Darwin notification, which unlike a distributed notification can be
+ delivered to any queue, so a client gets frames however busy its main thread is. Its state carries
+ the surface ID, so a client learns of a new surface in step with the frames for it.
+ */
+static const char *FrameNotificationName(NSString *uuid)
+{
+    return [[SyphonDirectFrameNotificationPrefix stringByAppendingString:uuid] UTF8String];
+}
+
 static NSDictionary *ParseAnnouncement(id object)
 {
     if (![object isKindOfClass:[NSString class]])
@@ -43,7 +56,8 @@ static NSDictionary *ParseAnnouncement(id object)
     if (![parsed isKindOfClass:[NSDictionary class]]
         || ![parsed[@"uuid"] isKindOfClass:[NSString class]]
         || ![parsed[@"v"] isKindOfClass:[NSNumber class]]
-        || [parsed[@"v"] integerValue] > kSyphonDirectVersion)
+        || [parsed[@"v"] integerValue] > kSyphonDirectVersion
+        || [parsed[@"v"] integerValue] < kSyphonDirectOldestUsableVersion)
     {
         return nil;
     }
@@ -146,6 +160,7 @@ static NSMutableSet<NSString *> *sRegularServers;
     NSMutableDictionary<NSString *, NSDate *> *_clients; // client UUID to when it was last heard from
     SyphonSafeBool _hasClients;
     dispatch_source_t _timer;
+    int _frameToken;
 }
 
 + (BOOL)automaticallyNotifiesObserversForKey:(NSString *)key
@@ -162,6 +177,10 @@ static NSMutableSet<NSString *> *sRegularServers;
         _lock = OS_UNFAIR_LOCK_INIT;
         _clients = [NSMutableDictionary dictionary];
         SyphonSafeBoolSet(&_hasClients, NO);
+        if (notify_register_check(FrameNotificationName(uuid), &_frameToken) != NOTIFY_STATUS_OK)
+        {
+            _frameToken = NOTIFY_TOKEN_INVALID;
+        }
         Observe(self, @selector(handleAttach:), SyphonDirectAttachNotification, nil);
         Observe(self, @selector(handleDetach:), SyphonDirectDetachNotification, nil);
         // The regular request, which SyphonServerDirectory posts and a sandboxed process may receive
@@ -183,6 +202,7 @@ static NSMutableSet<NSString *> *sRegularServers;
 {
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     if (_timer) dispatch_source_cancel(_timer);
+    if (notify_is_valid_token(_frameToken)) notify_cancel(_frameToken);
 }
 
 - (BOOL)hasClients
@@ -230,6 +250,8 @@ static NSMutableSet<NSString *> *sRegularServers;
     os_unfair_lock_lock(&_lock);
     _surfaceID = surfaceID;
     BOOL tell = _isPublic || _clients.count > 0;
+    // Set before the next frame is signalled, so clients switch surface exactly then
+    notify_set_state(_frameToken, surfaceID);
     os_unfair_lock_unlock(&_lock);
     if (tell)
     {
@@ -241,7 +263,7 @@ static NSMutableSet<NSString *> *sRegularServers;
 {
     if (SyphonSafeBoolGet(&_hasClients))
     {
-        Post(SyphonDirectFrameNotification, _uuid);
+        notify_post(FrameNotificationName(_uuid));
     }
 }
 
@@ -301,7 +323,7 @@ static NSMutableSet<NSString *> *sRegularServers;
             os_unfair_lock_lock(&_lock);
             BOOL hasFrame = _surfaceID != 0;
             os_unfair_lock_unlock(&_lock);
-            if (hasFrame) Post(SyphonDirectFrameNotification, _uuid);
+            if (hasFrame) notify_post(FrameNotificationName(_uuid));
         }
     }
 }
@@ -386,6 +408,7 @@ static NSMutableSet<NSString *> *sRegularServers;
     dispatch_source_t _timer;
     IOSurfaceID _surfaceID;
     BOOL _stopped;
+    int _frameToken;
     _Atomic(CFAbsoluteTime) _lastHeard;
 }
 
@@ -397,12 +420,17 @@ static NSMutableSet<NSString *> *sRegularServers;
         _serverUUID = [uuid copy];
         _delegate = delegate;
         _attachObject = [NSString stringWithFormat:@"%@/%@", uuid, [[NSUUID UUID] UUIDString]];
-        // Notifications arrive on the main thread and are handled on this queue, in order, so a busy
-        // main thread delays frames but a slow frame handler doesn't block the main thread
+        // Everything is handled on this queue, in order. Frames arrive on it directly; the rest arrives on the main thread
         dispatch_queue_attr_t attributes = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, -1);
         _queue = dispatch_queue_create("info.v002.syphon.direct.client", attributes);
         Observe(self, @selector(handleAnnounce:), SyphonDirectAnnounceNotification, nil);
-        Observe(self, @selector(handleFrame:), SyphonDirectFrameNotification, uuid);
+        __weak SyphonDirectClient *weakClient = self;
+        if (notify_register_dispatch(FrameNotificationName(uuid), &_frameToken, _queue, ^(int token) {
+            [weakClient handleFrameWithToken:token];
+        }) != NOTIFY_STATUS_OK)
+        {
+            _frameToken = NOTIFY_TOKEN_INVALID;
+        }
         Observe(self, @selector(handleRetire:), SyphonDirectRetireNotification, uuid);
         IOSurfaceID known = [SyphonDirectRegistry lastSurfaceIDForUUID:uuid];
         if (known)
@@ -440,6 +468,7 @@ static NSMutableSet<NSString *> *sRegularServers;
     }
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     dispatch_source_cancel(_timer);
+    if (notify_is_valid_token(_frameToken)) notify_cancel(_frameToken);
     Post(SyphonDirectDetachNotification, _attachObject);
 }
 
@@ -475,12 +504,20 @@ static NSMutableSet<NSString *> *sRegularServers;
     }
 }
 
-- (void)handleFrame:(NSNotification *)notification
+// On our queue
+- (void)handleFrameWithToken:(int)token
 {
+    @synchronized (self) {
+        if (_stopped) return;
+    }
     _lastHeard = CFAbsoluteTimeGetCurrent();
-    dispatch_async(_queue, ^{
-        [self->_delegate directServerDidPublishFrame];
-    });
+    uint64_t state = 0;
+    if (notify_get_state(token, &state) == NOTIFY_STATUS_OK && state != 0 && (IOSurfaceID)state != _surfaceID)
+    {
+        _surfaceID = (IOSurfaceID)state;
+        [_delegate directServerDidChangeSurfaceID:_surfaceID];
+    }
+    [_delegate directServerDidPublishFrame];
 }
 
 - (void)handleRetire:(NSNotification *)notification
